@@ -12,6 +12,7 @@ from app.config import GEMINI_REASONING_MODEL
 from app.database.cases import get_all_pages, get_connection, save_artifact, save_report
 from app.database.statutes import format_statute_context, search_statutes
 from app.documents.context import RECORD_BATCH_CHARS, record_context, review_original_batches
+from app.simulation.audit_triage import triage_rejected_audit
 from app.simulation.models import (
     CaseManagerReport,
     JudicialReview,
@@ -63,6 +64,9 @@ def stage_case_manager() -> dict[str, Any]:
 
     If any element is missing, write: Not present in the record.
     Write in continuous formal prose and numbered paragraphs. Do not use markdown or decorative symbols.
+    Relative references such as "on that day", "the said date" or "thereafter": report the date the nearest antecedent gives and, if another reading is possible, say so; do not resolve it silently.
+    When summarising a list of acts or rights (for example sell, alienate, transfer, mortgage), reproduce the source's full list.
+    If the record is civil or otherwise non-criminal, describe it as such; do not assume a criminal or Sessions Court context.
     The report fields must still match the required JSON schema.
     """
         )
@@ -84,6 +88,7 @@ def stage_case_manager() -> dict[str, Any]:
         user = f"STRUCTURED CASE DATA:\n{structured}\n\n{record}"
 
         original_input = user
+        audit_notes: list[dict] = []
         for attempt in range(3):
             report = call_structured(system, user, CaseManagerReport, max_tokens=8000)
             audit = call_structured(
@@ -99,6 +104,9 @@ def stage_case_manager() -> dict[str, Any]:
                 max_tokens=5000,
                 model=GEMINI_REASONING_MODEL,
             )
+            main_audit_rejected = not (
+                audit.acceptable and not audit.material_errors and not audit.corrections_required
+            )
             if audit.acceptable and not audit.material_errors and not audit.corrections_required:
                 corrections = review_original_batches(
                     conn, report.model_dump_json(), f"case_manager_source_audit_{attempt + 1}"
@@ -107,6 +115,11 @@ def stage_case_manager() -> dict[str, Any]:
                     audit.acceptable = False
                     audit.corrections_required.extend(corrections)
             save_artifact(conn, f"case_manager_audit_{attempt + 1}", audit.model_dump())
+            audit_notes = []
+            if main_audit_rejected:
+                audit, audit_notes = triage_rejected_audit(conn, report.model_dump_json(), audit)
+                if audit_notes:
+                    save_artifact(conn, f"case_manager_audit_notes_{attempt + 1}", audit_notes)
             if audit.acceptable and not audit.material_errors and not audit.corrections_required:
                 break
             # Retain rejected drafts for diagnosis, but never publish them as approved reports.
@@ -132,6 +145,13 @@ def stage_case_manager() -> dict[str, Any]:
                 "Return the complete corrected report."
             )
 
+            if audit_notes:
+                user += (
+                    "\nREVIEWER FINDINGS REJECTED AFTER SOURCE CHECK (do not change the report for these; "
+                    "keep the source's wording and state any ambiguity):\n"
+                    + json.dumps(audit_notes, ensure_ascii=False)
+                )
+
         def _num_lines(items: list) -> str:
             """Format a list as numbered paragraphs, or state that the record has no entry."""
             if not items:
@@ -152,6 +172,11 @@ def stage_case_manager() -> dict[str, Any]:
             f"Key gaps and inconsistencies:\n{_num_lines(report.key_gaps_and_inconsistencies)}\n\n"
             f"Document inventory:\n{_num_lines(report.document_inventory)}"
         )
+        ambiguity = [n for n in audit_notes if n["verdict"] == "source_ambiguous"]
+        if ambiguity:
+            content += "\n\nSource ambiguities noted in audit:\n" + _num_lines(
+                [f'{n["reasoning"]} (source: "{n["source_quote"]}")' for n in ambiguity]
+            )
         statute_hits = []
         for law in laws:
             statute_hits.extend(

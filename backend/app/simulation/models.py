@@ -69,6 +69,22 @@ class JudicialReview(BaseModel):
     strengths: list[str]
 
 
+class FindingVerdict(BaseModel):
+    """Source-checked verdict on one reviewer finding."""
+
+    index: int
+    verdict: Literal["supported", "not_supported", "source_ambiguous", "minor_omission"]
+    page_ref: str = ""
+    source_quote: str = Field(description="Exact words copied from the pages that decide the question")
+    reasoning: str
+
+
+class FindingTriage(BaseModel):
+    """Verdicts for rejected Case Manager audit findings."""
+
+    verdicts: list[FindingVerdict]
+
+
 def validate_references(report: BaseModel, record_ids: set[str], authority_ids: set[str]) -> None:
     """Reject page or authority identifiers that are absent from the supplied record."""
 
