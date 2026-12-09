@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -17,6 +18,15 @@ from app.services.run_context import SimulationCancelled, check_cancelled
 PDF_WORKERS = max(2, min(4, int(os.getenv("PDF_EXTRACT_WORKERS", "4"))))
 PAGE_TRANSCRIBE_RETRIES = max(1, int(os.getenv("PAGE_TRANSCRIBE_RETRIES", "3")))
 PAGE_TRANSCRIBE_RETRY_BACKOFF = float(os.getenv("PAGE_TRANSCRIBE_RETRY_BACKOFF", "1.5"))
+
+
+# ASCII digits only: preserve Devanagari numbers and every digit as transcribed.
+_SPLIT_DATE = re.compile(r"(\b[0-9]{1,2}\s*[-/.]\s*[0-9]{1,2}\s*[-/.])\s*\n\s*([0-9]{2,4}\b)")
+
+
+def join_split_dates(text: str) -> str:
+    """Rejoin a date's year broken onto the next line without changing digits."""
+    return _SPLIT_DATE.sub(r"\1\2", text)
 
 
 def validate_pdfs(file_groups):
@@ -117,6 +127,7 @@ def ingest_documents(
                 )
                 for row, retried in results:
                     check_cancelled()
+                    row["text"] = join_split_dates(row["text"])
                     bulk_insert_pages(conn, [row])
                     stats[row["doc_type"]] += 1
                     stats["transcribed_pages"] += 1
